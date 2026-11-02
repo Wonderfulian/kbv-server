@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Wonderfulian/kbv-server",
   "title": "Korea Business Verify (KBV)",
-  "description": "Independent, unaffiliated: verify Korean businesses and check import rules. ~10 free/day, then x402.",
+  "description": "Korea import requirements by HS code, plus Korean company lookup by name, status and KYB checks.",
   "repository": {
     "url": "https://github.com/Wonderfulian/kbv-server",
     "source": "github"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "remotes": [
     {
       "type": "streamable-http",
