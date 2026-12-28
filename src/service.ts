@@ -27,6 +27,8 @@ import type { ToolRejection } from './tool-rejections.js';
 
 export type ToolOutcome =
   | 'ok'
+  /** MCP batch: some entries answered, the rest not checked. */
+  | 'partial'
   | 'cache_fallback'
   | 'invalid_input'
   | 'upstream_unavailable'

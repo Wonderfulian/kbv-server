@@ -17,7 +17,7 @@
  */
 
 export const BASE_URL = 'https://kbv-server-f7vfitmlkq-du.a.run.app';
-const REPO_URL = 'https://github.com/Wonderfulian/kbv-server';
+export const REPO_URL = 'https://github.com/Wonderfulian/kbv-server';
 
 /** One x402-gated route, as the manifest advertises it. */
 export interface ManifestResource {
@@ -81,6 +81,17 @@ export function buildX402Manifest(input: {
 /** Route table shape the payment middleware and this file share (key: "METHOD /path"). */
 export type PricedRoutes = Record<string, { accepts: { scheme: string; price: string }[] }>;
 
+/** Each paid route with its price in words — shared by llms.txt and the MCP free-tier notice. */
+export function routePrices(routes: PricedRoutes, unitNotes: Record<string, string> = {}): { method: string; path: string; price: string }[] {
+  return Object.entries(routes).map(([key, r]) => {
+    const [method, path] = key.split(' ');
+    const a = r.accepts[0];
+    const note = unitNotes[key];
+    const price = a.scheme === 'upto' ? `${note ? `${note}, ` : ''}authorized up to ${a.price} per call` : a.price;
+    return { method, path, price };
+  });
+}
+
 /**
  * The Paid lines are generated from the route table that sets each 402 price,
  * like /.well-known/x402 — a hand-written copy went stale within a day of a new
@@ -90,12 +101,7 @@ export type PricedRoutes = Record<string, { accepts: { scheme: string; price: st
  */
 export function pricingLines(routes?: PricedRoutes, unitNotes: Record<string, string> = {}): string {
   if (!routes) return '- This deployment is not charging: no payment address is configured.';
-  const lines = Object.entries(routes).map(([key, r]) => {
-    const a = r.accepts[0];
-    const note = unitNotes[key];
-    const price = a.scheme === 'upto' ? `${note ? `${note}, ` : ''}authorized up to ${a.price} per call` : a.price;
-    return `  - ${key} — ${price}`;
-  });
+  const lines = routePrices(routes, unitNotes).map((r) => `  - ${r.method} ${r.path} — ${r.price}`);
   return [
     '- Paid routes (x402, USDC on Base). This list is generated from the same route table that sets each 402 price:',
     ...lines,
@@ -136,7 +142,7 @@ All responses are English-normalized JSON with ISO 8601 dates.
 - Example prompts:
   - "Find the Korean business registration number for Samsung Electronics."
   - "Check the status of Korean business 124-81-00998."
-  - "Screen these 40 supplier numbers and tell me which are closed or barred from public contracts."
+  - "Screen these 10 supplier numbers and tell me which are closed or barred from public contracts."
 
 ## REST API
 
@@ -175,6 +181,11 @@ Example:
 
 - Approximately 10 free lookups per IP per day, resetting 00:00 UTC; not strictly enforced (the counter is in
   server memory, per instance, and resets on redeploy). MCP tools use it automatically; REST opts in with ?free=1.
+- check_korean_business_batch (MCP) with more numbers than free lookups left: the first ones are checked, the rest
+  come back as "status": "not_checked" — no result, not a clean one. Malformed numbers are marked the same way and use
+  no free lookup. With 0 left, nothing is checked and the tool returns free_tier_exceeded.
+- Need more than the free tier? Leave your list size and how often you need it checked at ${REPO_URL}/issues
+  (a public board: do not post business registration numbers there).
 ${pricingLines(routes, unitNotes)}
 
 ## Privacy and data source

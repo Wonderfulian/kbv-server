@@ -116,17 +116,21 @@ describe('check_korean_business_batch (MCP tool)', () => {
     expect(state.statusCalls).toHaveLength(0);
   });
 
-  it('rejects a malformed number, naming its index, without calling the upstream', async () => {
+  it('marks a malformed number not_checked and answers the rest; a batch with no valid number is refused', async () => {
     const { deps, state } = makeDeps();
     const client = await connect(deps);
 
-    const res = await call(client, [A, '12345']);
-
-    expect(res.isError).toBe(true);
+    const res = await call(client, ['12345', A]);
+    expect(res.isError).toBeFalsy();
     const body = JSON.parse(res.content[0].text);
-    expect(body.error).toBe('invalid_business_number');
-    expect(body.message).toContain('business_numbers[1]');
-    expect(state.statusCalls).toHaveLength(0);
+    expect(body.results[0]).toEqual({ business_number: '12345', status: 'not_checked', reason: 'invalid_number' });
+    expect(body.results[1]).toMatchObject({ business_number: A, status: 'active' });
+    expect(state.statusCalls).toEqual([[A]]);
+
+    const none = await call(client, ['12345', 'abc']);
+    expect(none.isError).toBe(true);
+    expect(JSON.parse(none.content[0].text).error).toBe('invalid_business_number');
+    expect(state.statusCalls).toHaveLength(1);
   });
 
   it('serves cached numbers with cache:true and only fetches the rest from NTS', async () => {

@@ -28,6 +28,7 @@ import { buildMcpServer } from './mcp.js';
 import { createQuota, type Quota } from './quota.js';
 import { buildRestRouter, PRICE_PER_LOOKUP_ATOMIC } from './rest.js';
 import { buildLlmsTxt, buildX402Manifest } from './discovery.js';
+import { paidRouteLines } from './free-tier.js';
 import { hsGuard, IMPORT_REQUIREMENTS_PATH } from './hs-guard.js';
 import { normalizeHsInput } from './hs-master.js';
 import { TEST_HS_CODE } from './import-requirements.js';
@@ -232,6 +233,7 @@ export function buildApp(deps: Deps, x402?: X402Options): express.Express {
   if (deps.hsMaster) app.use(hsGuard({ loadMaster: deps.hsMaster, log: deps.hsLog }));
 
   let quota: Quota | undefined;
+  let paidRoutes: ((tool: string) => string) | undefined;
   if (x402) {
     quota = createQuota(x402.dailyFreeTier);
     const network = x402.network as Network;
@@ -436,7 +438,9 @@ export function buildApp(deps: Deps, x402?: X402Options): express.Express {
     const manifest = buildX402Manifest({ routes, updated: new Date().toISOString() });
     // Same table, same prices: llms.txt can no longer drift from the 402s.
     const unit = `$${(PRICE_PER_LOOKUP_ATOMIC / 1_000_000).toFixed(2)}`;
-    llmsTxt = buildLlmsTxt(routes, { 'POST /v1/business/batch': `${unit} per number`, [IMPORT_BATCH_ROUTE_KEY]: `${unit} per valid HS code` });
+    const unitNotes = { 'POST /v1/business/batch': `${unit} per number`, [IMPORT_BATCH_ROUTE_KEY]: `${unit} per valid HS code` };
+    llmsTxt = buildLlmsTxt(routes, unitNotes);
+    paidRoutes = (tool) => paidRouteLines(routes, unitNotes, tool);
     app.get('/.well-known/x402', (_req, res) => {
       res.type('application/json').set('Cache-Control', 'public, max-age=3600').json(manifest);
     });
@@ -478,7 +482,15 @@ export function buildApp(deps: Deps, x402?: X402Options): express.Express {
       const activeQuota = quota;
       const server = buildMcpServer(
         deps,
-        activeQuota ? { tryConsume: (units) => activeQuota.tryConsume(req.ip ?? 'unknown', units) } : undefined,
+        activeQuota && x402
+          ? {
+              tryConsume: (units) => activeQuota.tryConsume(req.ip ?? 'unknown', units),
+              refund: (units) => activeQuota.refund(req.ip ?? 'unknown', units),
+              remaining: () => activeQuota.remaining(req.ip ?? 'unknown'),
+              dailyLimit: x402.dailyFreeTier,
+              paidRoutes,
+            }
+          : undefined,
       );
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on('close', () => {

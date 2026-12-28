@@ -14,6 +14,10 @@ const SWEEP_THRESHOLD = 10_000;
 export interface Quota {
   /** Consume `units` for `ip`; false when the daily limit would be exceeded. */
   tryConsume(ip: string, units: number): boolean;
+  /** Give back units spent on a lookup that got no answer. */
+  refund(ip: string, units: number): void;
+  /** Units `ip` can still consume today. */
+  remaining(ip: string): number;
 }
 
 export function createQuota(dailyLimit: number, now: () => Date = () => new Date()): Quota {
@@ -26,12 +30,24 @@ export function createQuota(dailyLimit: number, now: () => Date = () => new Date
     }
   }
 
+  function usedToday(ip: string, today: string): number {
+    const entry = used.get(ip);
+    return entry && entry.day === today ? entry.units : 0;
+  }
+
   return {
+    remaining(ip) {
+      return Math.max(0, dailyLimit - usedToday(ip, now().toISOString().slice(0, 10)));
+    },
+    refund(ip, units) {
+      const today = now().toISOString().slice(0, 10);
+      const current = usedToday(ip, today);
+      if (current > 0) used.set(ip, { day: today, units: Math.max(0, current - units) });
+    },
     tryConsume(ip, units) {
       const today = now().toISOString().slice(0, 10);
       sweep(today);
-      const entry = used.get(ip);
-      const current = entry && entry.day === today ? entry.units : 0;
+      const current = usedToday(ip, today);
       if (current + units > dailyLimit) return false;
       used.set(ip, { day: today, units: current + units });
       return true;

@@ -9,15 +9,18 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { isTestBusinessNumber, SOURCE, TEST_BUSINESS_NUMBER, type StatusResult, type VerifyResult } from './normalize.js';
+import { blockedText, NOT_CHECKED, partialBatchText, type FreeTierInfo, type NotCheckedReason } from './free-tier.js';
+import { isTestBusinessNumber, normalizeBusinessNumber, SOURCE, TEST_BUSINESS_NUMBER, type StatusResult, type VerifyResult } from './normalize.js';
 import { importRequirements, TEST_HS_CODE } from './import-requirements.js';
 import { classifyHsCodes, importRequirementsBatch, MAX_HS_BATCH } from './import-batch.js';
+import { MAX_BATCH } from './nts.js';
 import { observeToolRejections } from './tool-rejections.js';
 import {
   checkStatus,
   checkStatusBatch,
   isServiceError,
   verifyBusiness,
+  type BatchEntry,
   type BatchResult,
   type Deps,
   type ServiceResult,
@@ -29,19 +32,19 @@ export type { Deps, ToolOutcome } from './service.js';
  * Per-request context. When `tryConsume` is present the free-tier quota is
  * enforced on MCP tool calls too (same per-IP counter as REST), so MCP
  * cannot be used to bypass the paid REST endpoints. Over-quota MCP calls get
- * a plain error pointing to the paid REST API instead of an HTTP 402.
+ * a plain error (free-tier.ts) instead of an HTTP 402, and a business-number
+ * batch is answered as far as the remaining free lookups reach.
  */
 export interface McpRequestContext {
   tryConsume?: (units: number) => boolean;
+  /** Gives back free lookups when the registry could not be reached. */
+  refund?: (units: number) => void;
+  /** Free lookups this caller has left today. */
+  remaining?: () => number;
+  dailyLimit?: number;
+  /** Paid REST routes with prices, the given tool's own route first (free-tier.ts). */
+  paidRoutes?: (tool: string) => string;
 }
-
-const FREE_TIER_MESSAGE =
-  'Daily free tier exceeded for this IP (about 10 lookups per day, one per business number; resets 00:00 UTC). ' +
-  'Paid usage is available via the x402-enabled REST API on this host: ' +
-  'GET /v1/business/search ($0.02), GET /v1/business/{number}/status ($0.02), POST /v1/business/verify ($0.05), ' +
-  'POST /v1/business/batch ($0.02 per number, up to 100), GET /v1/korea-import/requirements ($0.03). ' +
-  'Payments are agent-payable via the x402 protocol (USDC on Base); see the README at ' +
-  'https://github.com/Wonderfulian/kbv-server for details.';
 
 /**
  * All three tools are pure lookups against the live NTS registry: they modify
@@ -80,6 +83,15 @@ function errorResult(error: string, message: string): ToolResult {
   };
 }
 
+/** Ten digits, or null when the entry is malformed. */
+function tryNormalize(raw: string): string | null {
+  try {
+    return normalizeBusinessNumber(raw);
+  } catch {
+    return null;
+  }
+}
+
 function toToolResult(res: ServiceResult<StatusResult | VerifyResult | BatchResult>): ToolResult {
   if (isServiceError(res)) {
     return {
@@ -100,10 +112,14 @@ export function buildMcpServer(deps: Deps, ctx?: McpRequestContext): McpServer {
    * Returns an error result when the free tier is exhausted, null otherwise.
    * `units` mirrors pricing (status/verify = 1, batch = one per number).
    */
-  function quotaGate(tool: string, units: number): ToolResult | null {
+  function quotaGate(tool: string, units: number, numbersSent?: number): ToolResult | null {
     if (units <= 0 || !ctx?.tryConsume || ctx.tryConsume(units)) return null;
     deps.log?.({ tool, outcome: 'free_tier_exceeded', ms: 0 });
-    return errorResult('free_tier_exceeded', FREE_TIER_MESSAGE);
+    return errorResult('free_tier_exceeded', blockedText(units, freeTierInfo(tool), numbersSent));
+  }
+
+  function freeTierInfo(tool: string): FreeTierInfo {
+    return { dailyLimit: ctx?.dailyLimit ?? 10, left: ctx?.remaining?.() ?? 0, paidRoutes: ctx?.paidRoutes?.(tool) };
   }
 
   server.registerTool(
@@ -139,7 +155,10 @@ export function buildMcpServer(deps: Deps, ctx?: McpRequestContext): McpServer {
       title: 'Batch check Korean business status',
       description:
         'Screen a list of up to 100 Korean businesses in a single call by their 10-digit business ' +
-        'registration numbers (사업자등록번호). Returns one entry per input number (order preserved) with ' +
+        'registration numbers (사업자등록번호). About 10 numbers a day are free: a longer list is checked as far as ' +
+        'the free lookups left today reach, and every other entry comes back as "status": "not_checked", which ' +
+        'means no result, not active or clear — never report those as fine. Malformed numbers are also ' +
+        '"not_checked" and use no free lookup. Returns one entry per input number (order preserved) with ' +
         'registration status, tax type, and any public-procurement debarment ("부정당업자 제재") on record — ' +
         'a company can be perfectly active and still barred from public contracts. The summary counts how ' +
         'many are currently debarred. Use this for supplier, vendor or customer list screening instead of ' +
@@ -153,24 +172,33 @@ export function buildMcpServer(deps: Deps, ctx?: McpRequestContext): McpServer {
           .describe('1-100 Korean business registration numbers; hyphens/spaces allowed'),
       },
       outputSchema: {
+        notice: z.string().optional().describe('Present when some entries were not checked, and why'),
         results: z.array(
-          z.object({
-            ...statusOutputShape,
-            // Absent when this server has no debarment data loaded; an empty
-            // array means screened and clear. The two are not the same.
-            sanctions: z
-              .array(
-                z.object({
-                  institution: z.string().optional(),
-                  law: z.string().optional(),
-                  begins_on: z.string().optional(),
-                  ends_on: z.string().optional(),
-                  status: z.string().optional(),
-                  active: z.boolean(),
-                }),
-              )
-              .optional(),
-          }),
+          z.union([
+            z.object({
+              ...statusOutputShape,
+              // Absent when this server has no debarment data loaded; an empty
+              // array means screened and clear. The two are not the same.
+              sanctions: z
+                .array(
+                  z.object({
+                    institution: z.string().optional(),
+                    law: z.string().optional(),
+                    begins_on: z.string().optional(),
+                    ends_on: z.string().optional(),
+                    status: z.string().optional(),
+                    active: z.boolean(),
+                  }),
+                )
+                .optional(),
+            }),
+            // No registry fields at all: nothing here can be read as a result.
+            z.object({
+              business_number: z.string(),
+              status: z.literal(NOT_CHECKED),
+              reason: z.enum(['free_limit_reached', 'invalid_number']),
+            }),
+          ]),
         ),
         summary: z.object({
           total: z.number(),
@@ -179,16 +207,63 @@ export function buildMcpServer(deps: Deps, ctx?: McpRequestContext): McpServer {
           closed: z.number(),
           not_registered: z.number(),
           sanctioned: z.number().optional(),
+          // Present only when some entries were not checked; the counts above then cover the checked ones.
+          checked: z.number().optional(),
+          not_checked: z.number().optional(),
         }),
       },
     },
     async ({ business_numbers }) => {
-      // Invalid sizes consume nothing — the service rejects them before any query.
-      const billable = business_numbers.filter((n) => !isTestBusinessNumber(n)).length;
-      const units = business_numbers.length <= 100 ? billable : 0;
-      const gate = quotaGate('check_korean_business_batch', units);
-      if (gate) return gate;
-      return toToolResult(await checkStatusBatch(deps, business_numbers));
+      const tool = 'check_korean_business_batch';
+      const entries = business_numbers.map((raw) => ({ raw, number: tryNormalize(raw) }));
+      const valid = entries.flatMap((e) => (e.number === null ? [] : [e.number]));
+      // Too long, or nothing well-formed: the service refuses it before any
+      // query, and no free lookup is spent.
+      if (business_numbers.length > MAX_BATCH || valid.length === 0) {
+        return toToolResult(await checkStatusBatch(deps, business_numbers));
+      }
+
+      // One free lookup per distinct number; the test number is exempt.
+      const metered = [...new Set(valid)].filter((n) => !isTestBusinessNumber(n));
+      const grant = ctx?.remaining ? Math.min(metered.length, ctx.remaining()) : metered.length;
+      if (metered.length > 0) {
+        const gate = quotaGate(tool, grant > 0 ? grant : metered.length, entries.length);
+        if (gate) return gate;
+      }
+      const withheld = new Set(metered.slice(grant));
+
+      const asked = valid.filter((n) => !withheld.has(n));
+      // An answer that leaves entries out is logged as "partial", not "ok".
+      const batchDeps: Deps =
+        asked.length === entries.length
+          ? deps
+          : { ...deps, log: (info) => deps.log?.({ ...info, outcome: info.outcome === 'ok' ? 'partial' : info.outcome }) };
+      const out = await checkStatusBatch(batchDeps, asked);
+      if (isServiceError(out)) {
+        ctx?.refund?.(grant); // no answer, so no free lookup spent
+        return toToolResult(out);
+      }
+      if (out.result.results.length === entries.length) return toToolResult(out);
+
+      // Input order is kept, and what was not looked up says so in its own row.
+      const answered = [...out.result.results];
+      const results = entries.map(({ raw, number }) => {
+        if (number !== null && !withheld.has(number)) return answered.shift() as BatchEntry;
+        const reason: NotCheckedReason = number === null ? 'invalid_number' : 'free_limit_reached';
+        return { business_number: number ?? raw, status: NOT_CHECKED, reason };
+      });
+      const checked = out.result.results.length;
+      const invalid = entries.length - valid.length;
+      const body = {
+        // First, so it is read before the rows.
+        notice: partialBatchText(
+          { total: entries.length, checked, overLimit: entries.length - checked - invalid, invalid },
+          ctx?.remaining ? freeTierInfo(tool) : undefined,
+        ),
+        results,
+        summary: { ...out.result.summary, total: entries.length, checked, not_checked: entries.length - checked },
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(body, null, 2) }], structuredContent: body };
     },
   );
 

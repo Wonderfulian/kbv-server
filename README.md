@@ -179,7 +179,10 @@ Check **up to 100 businesses in a single call** — for screening supplier or cu
 - Each entry also carries **`sanctions`** — public-procurement debarments (부정당업자 제재) on record for that company, with `active` marking one in force today. A company can be perfectly active and still barred from public contracts, and `summary.sanctioned` counts how many of your list are. An empty array means screened and clear; the field being **absent** means this server has no debarment data loaded — not the same thing.
 - The whole batch is answered with **one** upstream NTS query.
 - Numbers checked within the last 24 hours may be served from cache (marked `"cache": true` with their original `checked_at`) and are excluded from the upstream query.
-- More than 100 numbers, or any malformed number, is rejected **before** anything is queried.
+- **More numbers than free lookups left (MCP):** the first ones are checked, up to about 10 a day, and every other entry comes back in its place as `{ "business_number": "…", "status": "not_checked", "reason": "free_limit_reached" }`. **`not_checked` is not a result** — it does not mean active, clear or problem-free. A `notice` says how many were checked, and `summary` adds `checked` and `not_checked`; its other counts cover checked entries only. With no free lookups left, nothing is checked and the tool returns `free_tier_exceeded`.
+- **Malformed numbers (MCP)** come back as `not_checked` with `"reason": "invalid_number"`, use no free lookup, and do not stop the rest. A list with no valid number at all is refused with `invalid_business_number`. Repeated numbers use one free lookup.
+- `POST /v1/business/batch` (REST) is all-or-nothing: any malformed number is rejected, and a list larger than the free lookups left answers `402`.
+- More than 100 numbers is rejected **before** anything is queried.
 
 ### `verify_korean_business`
 
@@ -380,7 +383,8 @@ Errors are returned as MCP tool errors (or REST 4xx/5xx responses) with a machin
 
 | `error` | Meaning |
 |---|---|
-| `invalid_business_number` | The business number is not 10 digits. Nothing was queried. |
+| `invalid_business_number` | The business number is not 10 digits (in an MCP batch: none of them is). Nothing was queried. |
+| `free_tier_exceeded` | (MCP) The call needs more free lookups than are left today. Nothing was checked; the message says when they refill and what to do next. |
 | `invalid_opening_date` | (verify) `opening_date` is not `YYYY-MM-DD`. The number itself was not the problem. Nothing was queried. |
 | `batch_limit_exceeded` | More than 100 numbers (or HS codes) in one batch call. Nothing was queried. |
 | `invalid_request` | (REST only) The request body does not match the expected shape. |
@@ -425,7 +429,7 @@ Errors are returned as MCP tool errors (or REST 4xx/5xx responses) with a machin
 ## Pricing
 
 - **The number `124-81-00998` is free and unlimited.** Samsung Electronics — a real, listed company — is exempt from the daily allowance, so wiring up a client costs you nothing. Live NTS data, not a fixture.
-- **Free tier: approximately 10 lookups per IP per day** (a batch call counts one per number), resetting at 00:00 UTC. The counter lives in server memory: it is per server instance and resets whenever the service is redeployed, so treat the number as approximate, not strictly enforced. No account or key is needed. MCP tools use it automatically; REST calls opt in by appending **`?free=1`** — without the flag, REST answers `402` with x402 payment requirements. MCP and REST share the same counter.
+- **Free tier: approximately 10 lookups per IP per day** (a batch call counts one per number; over MCP a repeated number counts once), resetting at 00:00 UTC. The counter lives in server memory: it is per server instance and resets whenever the service is redeployed, so treat the number as approximate, not strictly enforced. No account or key is needed. MCP tools use it automatically; REST calls opt in by appending **`?free=1`** — without the flag, REST answers `402` with x402 payment requirements. MCP and REST share the same counter.
 - **Finding is free, confirming is paid.** `GET /v1/business/search?q=…&free=1` returns names, business numbers and confidence within the free tier — an agent that only knows a company name can always reach a number. The paid call adds the `evidence` fields (status, tax type, region, listing) that separate similarly named companies.
 - Beyond the free tier, the REST endpoints are **pay-per-call via the [x402](https://www.x402.org/) protocol** (USDC on Base mainnet, agent-payable — no signup):
   - `GET /v1/business/search` — **$0.02** (candidates with evidence)
@@ -434,7 +438,8 @@ Errors are returned as MCP tool errors (or REST 4xx/5xx responses) with a machin
   - `POST /v1/business/batch` — **$0.02 per number** (authorize up to $2.00, settled at actual usage)
   - `GET /v1/korea-import/requirements` — **$0.03** (with `?free=1`, a summary: item name, tariff, whether the code is restricted and how many requirements; the paid call adds statutes, approving agencies, certificates and the quoted conditions. HS code `8516710000` is always free and complete)
   - `POST /v1/korea-import/requirements/batch` — **$0.02 per valid HS code looked up** (authorize up to $2.00, settled at actual usage; invalid codes, failed lookups and `8516710000` are not charged)
-- Over-quota MCP tool calls return a `free_tier_exceeded` error that points to the paid REST endpoints above.
+- Over-quota MCP tool calls return a `free_tier_exceeded` error with the refill time and the paid REST endpoints above. `check_korean_business_batch` first uses whatever free lookups are left and marks the rest `not_checked`; the import batch tool does not split a list.
+- **Need more than the free tier?** Leave your list size and how often you need it checked in [Issues](https://github.com/Wonderfulian/kbv-server/issues). It is a public board, so do not post business registration numbers there.
 - Fair use: the upstream NTS quota is shared; the free tier keeps light usage free while heavy traffic moves to paid calls.
 
 ## FAQ
@@ -449,7 +454,7 @@ Errors are returned as MCP tool errors (or REST 4xx/5xx responses) with a machin
 
 **Can I verify a Korean company's identity before a transaction (KYB)?** Yes — call `verify_korean_business` with the number, representative name, and opening date; `identity_match: true` means the NTS confirms all three match.
 
-**Can I screen a whole supplier list at once?** Yes — `check_korean_business_batch` (or `POST /v1/business/batch`) takes up to 100 numbers per call and returns per-number registration status **and any public-procurement debarment**, plus a summary counting how many are currently barred. That combination is the actual screening question: a supplier can be operating normally and still be barred from public contracts.
+**Can I screen a whole supplier list at once?** Yes — `check_korean_business_batch` (or `POST /v1/business/batch`) takes up to 100 numbers per call and returns per-number registration status **and any public-procurement debarment**, plus a summary counting how many are currently barred. About 10 numbers a day are free; over MCP, the ones beyond that come back as `not_checked`. That combination is the actual screening question: a supplier can be operating normally and still be barred from public contracts.
 
 **Can I test without burning my free calls?** Yes. Queries for `124-81-00998` (Samsung Electronics) never count against the daily allowance, on any endpoint or tool — including inside a batch, where only the other numbers are billed. The response is live NTS data.
 
